@@ -639,9 +639,6 @@ export default function AICopilot({ document, onGenerateArtifact, onChatUpdated,
                   ? err.message
                   : "Transcription failed. Please try again."
             );
-          }
-        };
-
           } finally {
             // Guarantee the UI never stays frozen in "transcribing".
             ensureIdle();
