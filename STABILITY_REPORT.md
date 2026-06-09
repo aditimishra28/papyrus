@@ -146,6 +146,7 @@ Route (app)
 ├ ƒ /api/artifacts/generate
 ├ ƒ /api/chat
 ├ ƒ /api/documents/upload
+├ ƒ /api/transcribe
 ├ ƒ /api/vision/analyze
 ├ ○ /login
 └ ○ /workspace

@@ -110,6 +110,19 @@ ANTHROPIC_API_KEY = sk-ant-YOUR_KEY_HERE
 ```
 Get yours at [console.anthropic.com](https://console.anthropic.com).
 
+**Required for voice input (microphone transcription) — choose one:**
+```
+OPENAI_API_KEY = sk-YOUR_OPENAI_KEY_HERE
+```
+Or use Groq (free tier, faster):
+```
+GROQ_API_KEY = gsk_YOUR_GROQ_KEY_HERE
+```
+- OpenAI key: [platform.openai.com/api-keys](https://platform.openai.com/api-keys)
+- Groq key (free): [console.groq.com/keys](https://console.groq.com/keys)
+
+> Without either key the mic button falls back to browser-native speech recognition automatically. Voice input still works in Chrome/Edge but quality may vary.
+
 **Optional — Branding:**
 ```
 NEXT_PUBLIC_APP_NAME = Papyrus
@@ -212,10 +225,15 @@ Vercel Dashboard → Deployments → Latest → ⋯ → Redeploy
 
 | Variable | Required | Description |
 |---|---|---|
-| `ANTHROPIC_API_KEY` | **Yes** | Powers all AI features |
-| `NEXT_PUBLIC_SUPABASE_URL` | No* | Supabase project URL |
-| `NEXT_PUBLIC_SUPABASE_ANON_KEY` | No* | Supabase anon key |
+| `ANTHROPIC_API_KEY` | **Yes** | Powers all AI features (chat, vision, extraction) |
+| `OPENAI_API_KEY` | **Yes\*\*** | Whisper voice transcription (OpenAI) |
+| `GROQ_API_KEY` | **Yes\*\*** | Whisper voice transcription (Groq — free tier, faster) |
+| `NEXT_PUBLIC_SUPABASE_URL` | No† | Supabase project URL |
+| `NEXT_PUBLIC_SUPABASE_ANON_KEY` | No† | Supabase anon key |
 | `NEXT_PUBLIC_APP_NAME` | No | Defaults to "Papyrus" |
 | `NEXT_PUBLIC_COMPANY` | No | Defaults to "Corello" |
+
+\*\* Set at least one of `OPENAI_API_KEY` or `GROQ_API_KEY` to enable high-quality voice transcription. Without either, the mic falls back to browser-native speech recognition (Chrome/Edge only).  
+† Both Supabase vars must be set together, or neither.
 
 *Both Supabase vars must be set together, or neither.

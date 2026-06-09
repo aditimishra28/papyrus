@@ -63,6 +63,9 @@ function getSpeechRecognition(): SpeechRecognitionCtor | null {
   return window.SpeechRecognition ?? window.webkitSpeechRecognition ?? null;
 }
 
+// ── Voice state machine type ─────────────────────────────────────────────────
+type MicState = "idle" | "requesting_permission" | "recording" | "transcribing" | "error";
+
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 interface AICopilotProps {
@@ -124,11 +127,12 @@ export default function AICopilot({ document, onGenerateArtifact, onChatUpdated,
   // ── Voice state machine ───────────────────────────────────────────────────
   // idle → requesting_permission → recording → transcribing → idle
   //                             ↘ error (any stage)
-  type MicState = "idle" | "requesting_permission" | "recording" | "transcribing" | "error";
-  const [micState,    setMicState]    = useState<MicState>("idle");
-  const [micError,    setMicError]    = useState<string | null>(null);
-  const [interimText, setInterimText] = useState("");      // interim shown in banner
-  const [micAvailable, setMicAvailable] = useState(false); // set on mount
+  const [micState,       setMicState]       = useState<MicState>("idle");
+  const [micError,       setMicError]       = useState<string | null>(null);
+  const [interimText,    setInterimText]    = useState("");      // interim shown in banner
+  const [micAvailable,   setMicAvailable]   = useState(false);  // set on mount
+  // When true, next mic click goes directly to Web Speech (set after 503 from transcribe API).
+  const [useWebSpeechFallback, setUseWebSpeechFallback] = useState(false);
 
   // TTS state
   const [isSpeaking,     setIsSpeaking]     = useState(false);
@@ -141,9 +145,10 @@ export default function AICopilot({ document, onGenerateArtifact, onChatUpdated,
   const messagesEndRef   = useRef<HTMLDivElement>(null);
   const abortRef         = useRef<AbortController | null>(null);
   // MediaRecorder path
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const audioChunksRef   = useRef<BlobPart[]>([]);
-  const mediaStreamRef   = useRef<MediaStream | null>(null);
+  const mediaRecorderRef    = useRef<MediaRecorder | null>(null);
+  const audioChunksRef      = useRef<BlobPart[]>([]);
+  const mediaStreamRef      = useRef<MediaStream | null>(null);
+  const transcribeAbortRef  = useRef<AbortController | null>(null);
   // Web Speech fallback
   const recognitionRef   = useRef<SpeechRecognitionInstance | null>(null);
   const pendingVoiceText = useRef("");
@@ -455,12 +460,19 @@ export default function AICopilot({ document, onGenerateArtifact, onChatUpdated,
     }
   }, [locale]);
 
-  const stopWebSpeech = useCallback(() => {
-    recognitionRef.current?.stop();
-    recognitionRef.current = null;
+  const cancelTranscription = useCallback(() => {
+    transcribeAbortRef.current?.abort();
+    transcribeAbortRef.current = null;
     setMicState("idle");
     setInterimText("");
-    pendingVoiceText.current = "";
+  }, []);
+
+  const stopWebSpeech = useCallback(() => {
+    // Do NOT clear pendingVoiceText here — let onend fire and send whatever
+    // was captured (mirrors MediaRecorder behaviour: stop → send).
+    recognitionRef.current?.stop();
+    recognitionRef.current = null;
+    // State + interim are cleaned up in the onend handler.
   }, []);
 
   // ── Voice: MediaRecorder primary path ─────────────────────────────────────
@@ -515,9 +527,13 @@ export default function AICopilot({ document, onGenerateArtifact, onChatUpdated,
         };
 
         recorder.onstop = async () => {
+          // Clean up tracks immediately regardless of what happens next.
           stream.getTracks().forEach((t) => t.stop());
           mediaStreamRef.current = null;
           mediaRecorderRef.current = null;
+          // Safety net: if something below throws unexpectedly, always return to idle.
+          let cleanedUp = false;
+          const ensureIdle = () => { if (!cleanedUp) { cleanedUp = true; setMicState("idle"); setInterimText(""); } };
 
           const blob = new Blob(audioChunksRef.current, {
             type: recorder.mimeType || "audio/webm",
@@ -529,7 +545,7 @@ export default function AICopilot({ document, onGenerateArtifact, onChatUpdated,
           // Too short to contain speech (< 0.5 s at 128 kbps ≈ 8 KB)
           if (blob.size < 4_000) {
             dev("blob too small — skipping transcription");
-            setMicState("idle");
+            ensureIdle();
             return;
           }
 
@@ -539,19 +555,34 @@ export default function AICopilot({ document, onGenerateArtifact, onChatUpdated,
           try {
             const fd = new FormData();
             fd.append("audio", blob, "recording");
-            fd.append("language", LOCALE_BCP47[locale]);
+            // Send ISO 639-1 code directly — server strips region anyway, be explicit.
+            fd.append("language", LOCALE_BCP47[locale].split("-")[0]);
 
-            dev("transcribe request sent — size:", blob.size, "lang:", LOCALE_BCP47[locale]);
-            const res = await fetch("/api/transcribe", { method: "POST", body: fd });
+            // 25-second hard timeout — prevents the UI freezing indefinitely.
+            const abortCtrl = new AbortController();
+            transcribeAbortRef.current = abortCtrl;
+            const timeoutId = setTimeout(() => abortCtrl.abort(), 25_000);
+
+            dev("transcribe request sent — size:", blob.size, "lang:", LOCALE_BCP47[locale].split("-")[0]);
+            let res: Response;
+            try {
+              res = await fetch("/api/transcribe", { method: "POST", body: fd, signal: abortCtrl.signal });
+            } finally {
+              clearTimeout(timeoutId);
+              transcribeAbortRef.current = null;
+            }
             dev("transcribe response status:", res.status);
 
-            // 503 = OPENAI_API_KEY not configured → show error, fall back to Web Speech
+            // 503 = no STT key → switch to browser Web Speech for this session.
+            // Cannot call startWebSpeech() here (async context — no user gesture).
+            // Set a flag so the next mic click goes straight to Web Speech.
             if (res.status === 503) {
+              cleanedUp = true;
               setMicState("idle");
               setInterimText("");
-              setMicError("Transcription is not configured. Add OPENAI_API_KEY to Vercel and redeploy.");
-              setTimeout(() => setMicError(null), 6_000);
-              startWebSpeech();
+              setUseWebSpeechFallback(true);
+              setMicError("Server transcription not configured. Tap the mic again — browser voice recognition will be used instead.");
+              setTimeout(() => setMicError(null), 8_000);
               return;
             }
 
@@ -574,6 +605,7 @@ export default function AICopilot({ document, onGenerateArtifact, onChatUpdated,
               return;
             }
 
+            cleanedUp = true;
             setMicState("idle");
 
             if (hasDocumentRef.current) {
@@ -587,8 +619,15 @@ export default function AICopilot({ document, onGenerateArtifact, onChatUpdated,
               setTimeout(() => setMicError(null), 4_000);
             }
           } catch (err) {
-            setMicState("error");
+            cleanedUp = true;
+            transcribeAbortRef.current = null;
             setInterimText("");
+            if (err instanceof Error && err.name === "AbortError") {
+              // User cancelled or 25s timeout hit — return to idle cleanly.
+              setMicState("idle");
+              return;
+            }
+            setMicState("error");
             // Distinguish network failures from API/server errors
             const isNetworkErr =
               err instanceof TypeError &&
@@ -600,6 +639,12 @@ export default function AICopilot({ document, onGenerateArtifact, onChatUpdated,
                   ? err.message
                   : "Transcription failed. Please try again."
             );
+          }
+        };
+
+          } finally {
+            // Guarantee the UI never stays frozen in "transcribing".
+            ensureIdle();
           }
         };
 
@@ -650,6 +695,10 @@ export default function AICopilot({ document, onGenerateArtifact, onChatUpdated,
   // ── Unified mic click handler ──────────────────────────────────────────────
 
   const handleMicClick = useCallback(() => {
+    if (micState === "transcribing") {
+      cancelTranscription();
+      return;
+    }
     if (micState === "recording") {
       // Stop whichever mode is active
       if (mediaRecorderRef.current) stopRecording();
@@ -658,29 +707,17 @@ export default function AICopilot({ document, onGenerateArtifact, onChatUpdated,
     }
     if (micState === "idle" || micState === "error") {
       setMicError(null);
-      if (typeof window !== "undefined" && typeof window.MediaRecorder !== "undefined") {
+      const hasMediaRecorder = typeof window !== "undefined" && typeof window.MediaRecorder !== "undefined";
+      if (hasMediaRecorder && !useWebSpeechFallback) {
         startRecording();
       } else {
-        // MediaRecorder unavailable — go straight to Web Speech API
-        setMicState("requesting_permission");
-        navigator.mediaDevices
-          .getUserMedia({ audio: true })
-          .then((stream) => { stream.getTracks().forEach((t) => t.stop()); startWebSpeech(); })
-          .catch((err: Error) => {
-            setMicState("error");
-            if (err.name === "NotAllowedError" || err.name === "PermissionDeniedError") {
-              setMicError("Microphone blocked. Allow microphone permission in your browser settings, refresh, and try again.");
-            } else if (err.name === "NotFoundError") {
-              setMicError("No microphone found. Connect a microphone and try again.");
-            } else if (err.name === "NotSupportedError") {
-              setMicError("Voice input is not supported in this browser.");
-            } else {
-              setMicError(`Microphone error: ${err.message}`);
-            }
-          });
+        // MediaRecorder unavailable OR server transcription returned 503 — use Web Speech API.
+        // startWebSpeech() must be called directly from this user-gesture handler, not from
+        // inside a Promise callback, otherwise the browser blocks SpeechRecognition.start().
+        startWebSpeech();
       }
     }
-  }, [micState, startRecording, stopRecording, startWebSpeech, stopWebSpeech]);
+  }, [micState, useWebSpeechFallback, cancelTranscription, startRecording, stopRecording, startWebSpeech, stopWebSpeech]);
 
   // ── Render ────────────────────────────────────────────────────────────────
 
@@ -874,6 +911,15 @@ export default function AICopilot({ document, onGenerateArtifact, onChatUpdated,
                 {tr.stop}
               </button>
             )}
+            {micState === "transcribing" && (
+              <button
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={cancelTranscription}
+                className="text-[10px] text-[#F5C800]/60 hover:text-[#F5C800] shrink-0 font-medium"
+              >
+                {tr.stop}
+              </button>
+            )}
           </div>
         )}
 
@@ -904,7 +950,7 @@ export default function AICopilot({ document, onGenerateArtifact, onChatUpdated,
               data-tour="mic-btn"
               onMouseDown={(e) => e.preventDefault()}
               onClick={handleMicClick}
-              disabled={isStreaming || micState === "transcribing"}
+              disabled={isStreaming}
               title={
                 micState === "requesting_permission" ? "Requesting microphone permission…" :
                 micState === "recording"             ? "Click to stop and send" :
